@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Package module
+        run: |
+          npm ci
+          npm run package
+          ls -la *.tgz
+
+      - name: Upload .tgz artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: companion-module-tgz
+          path: soundninja-*.tgz
+          if-no-files-found: error

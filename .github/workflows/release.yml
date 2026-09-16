@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override (e.g. 1.0.1). Leave empty to use package.json. Creates a draft if none exists."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+          else
+            VER="$(jq -r .version package.json)"
+          fi
+          if [ -z "$VER" ] || [ "$VER" = "null" ]; then
+            echo "::error::Could not resolve version from input or package.json."
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "Using v${VER}"
+
+      - name: Require release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          create_draft() {
+            echo "No release for ${TAG}; creating draft"
+            if gh release create "$TAG" \
+              --draft \
+              --title "Companion Module Sound Ninja ${TAG}" \
+              --notes "" \
+              --target "${GITHUB_SHA}"; then
+              return 0
+            fi
+            gh release create "$TAG" \
+              --draft \
+              --title "Companion Module Sound Ninja ${TAG}" \
+              --notes ""
+          }
+
+          if ! REL_JSON="$(gh release view "$TAG" --json isDraft,id 2>/tmp/gh-release.err)"; then
+            if ! create_draft 2>/tmp/gh-release-create.err; then
+              if ! REL_JSON="$(gh release view "$TAG" --json isDraft,id 2>/tmp/gh-release.err)"; then
+                echo "::error::Could not create or load release ${TAG}."
+                cat /tmp/gh-release-create.err >&2 || true
+                cat /tmp/gh-release.err >&2 || true
+                exit 1
+              fi
+            else
+              REL_JSON="$(gh release view "$TAG" --json isDraft,id)"
+            fi
+          fi
+
+          IS_DRAFT="$(jq -r .isDraft <<<"$REL_JSON")"
+          if [ "$IS_DRAFT" != "true" ]; then
+            echo "::error::Release ${TAG} exists but is not a draft. Refusing to attach assets to a published release."
+            exit 1
+          fi
+
+          echo "Draft ${TAG} ready"
+
+      - name: Install Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Package module
+        run: |
+          npm ci
+          npm run package
+          ls -la *.tgz
+
+      - name: Attach .tgz to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TGZ=$(ls soundninja-*.tgz 2>/dev/null | head -1)
+          if [ -z "$TGZ" ]; then
+            TGZ=$(ls *.tgz 2>/dev/null | head -1)
+          fi
+          if [ -z "$TGZ" ]; then
+            echo "::error::No companion .tgz produced"
+            exit 1
+          fi
+
+          VERSIONED="SoundNinja-Companion-${VER}.tgz"
+          STABLE="SoundNinja-Companion.tgz"
+          cp "$TGZ" "$VERSIONED"
+          cp "$TGZ" "$STABLE"
+
+          echo "Uploading ${VERSIONED} and ${STABLE} to ${TAG}"
+          gh release upload "$TAG" "$VERSIONED" "$STABLE" --clobber
