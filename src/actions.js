@@ -88,7 +88,7 @@ export function updateActions(self) {
 }
 
 export function soundChoices(self) {
-	const sounds = self.sounds || []
+	const { sounds } = self.board
 	if (!sounds.length) {
 		return [{ id: '', label: 'No sounds (connect to Sound Ninja)' }]
 	}

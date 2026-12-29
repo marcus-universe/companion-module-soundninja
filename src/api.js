@@ -1,13 +1,20 @@
 const BACKOFF_START = 1000
 const BACKOFF_MAX = 15000
+/** Longest wait for an answer or for a connection to open. */
+const TIMEOUT = 5000
+/** How often a connection that says nothing is checked. */
+const CHECK_INTERVAL = 10000
 
 export class SoundNinjaApi {
 	constructor(log) {
 		this.log = log
+		this.timeout = TIMEOUT
+		this.checkInterval = CHECK_INTERVAL
 		this.ws = null
 		this.destroyed = false
 		this.backoff = BACKOFF_START
 		this.reconnectTimer = null
+		this.checkTimer = null
 		this.onState = null
 		this.onStatus = null
 		this.host = ''
@@ -42,6 +49,7 @@ export class SoundNinjaApi {
 			method,
 			headers: this.headers(body != null),
 			body: body != null ? JSON.stringify(body) : undefined,
+			signal: AbortSignal.timeout(this.timeout),
 		})
 		if (!res.ok) {
 			throw new Error(`${method} ${path} → ${res.status}`)
@@ -88,18 +96,56 @@ export class SoundNinjaApi {
 			clearTimeout(this.reconnectTimer)
 			this.reconnectTimer = null
 		}
-		if (this.ws) {
-			try {
-				this.ws.onopen = null
-				this.ws.onclose = null
-				this.ws.onerror = null
-				this.ws.onmessage = null
-				this.ws.close()
-			} catch {
-				/* ignore */
-			}
-			this.ws = null
+		this._dropSocket()
+	}
+
+	/** Lets go of the socket without waiting for its close event, which a dead connection never delivers. */
+	_dropSocket() {
+		clearTimeout(this.checkTimer)
+		this.checkTimer = null
+		const socket = this.ws
+		this.ws = null
+		if (!socket) return
+		socket.onopen = null
+		socket.onclose = null
+		socket.onmessage = null
+		// Closing a socket that is still connecting reports an error first.
+		socket.onerror = () => {}
+		try {
+			socket.close()
+		} catch {
+			/* ignore */
 		}
+	}
+
+	_lost(message) {
+		this._dropSocket()
+		if (this.destroyed) return
+		this._setStatus('error', message)
+		this._scheduleReconnect()
+	}
+
+	/**
+	 * A computer that loses power or network closes nothing: the socket looks
+	 * open and stays silent for good. So Sound Ninja is asked regularly whether
+	 * it is still there. The message on the socket is one it ignores; if Sound
+	 * Ninja was restarted meanwhile, sending it is what makes the old socket
+	 * fail.
+	 */
+	_scheduleCheck(socket, failed = 0) {
+		this.checkTimer = setTimeout(async () => {
+			try {
+				socket.send(JSON.stringify({ cmd: 'ping' }))
+				await this.probe()
+				failed = 0
+			} catch (e) {
+				failed++
+				this.log('debug', `No answer from Sound Ninja: ${e}`)
+			}
+			if (this.ws !== socket) return
+			if (failed >= 2) this._lost('No answer from Sound Ninja')
+			else this._scheduleCheck(socket, failed)
+		}, this.checkInterval)
 	}
 
 	_open() {
@@ -114,7 +160,10 @@ export class SoundNinjaApi {
 			return
 		}
 		this.ws = socket
+		this.checkTimer = setTimeout(() => this._lost('No answer from Sound Ninja'), this.timeout)
 		socket.onopen = () => {
+			clearTimeout(this.checkTimer)
+			this._scheduleCheck(socket)
 			this.backoff = BACKOFF_START
 			this._setStatus('ok')
 		}
@@ -132,10 +181,7 @@ export class SoundNinjaApi {
 			/* onclose handles reconnect */
 		}
 		socket.onclose = () => {
-			if (this.ws === socket) this.ws = null
-			if (this.destroyed) return
-			this._setStatus('error', 'Disconnected')
-			this._scheduleReconnect()
+			this._lost('Disconnected')
 		}
 	}
 

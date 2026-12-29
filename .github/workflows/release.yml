@@ -90,6 +90,7 @@ jobs:
       - name: Package module
         run: |
           npm ci
+          npm test
           npm run package
           ls -la *.tgz
 

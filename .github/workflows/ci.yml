@@ -19,9 +19,14 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
       - name: Package module
         run: |
-          npm ci
           npm run package
           ls -la *.tgz
 
